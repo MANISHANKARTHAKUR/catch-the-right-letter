@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b1a2f">
+<title>Sound & Letter</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;background:#0b1a2f;font-family:'Segoe UI',Roboto,sans-serif}
+  body{display:flex;flex-direction:column}
+  #gameCanvas{flex:1;width:100%;display:block;background:radial-gradient(circle at 20% 20%,#1d3f5e,#0a1a2a);touch-action:none;cursor:pointer}
+  .stats{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom));background:#0d1f30cc;color:#e2f0ff;font-weight:600;gap:8px}
+  .score-box,.best-box,.mode-box{background:#0b1a2f;padding:8px 14px;border-radius:40px;font-size:.95rem;display:flex;align-items:center;gap:6px;border:1px solid #3f7daa;white-space:nowrap}
+  .score-box span,.best-box span{font-size:1.4rem}
+  .mode-box span{font-size:1rem;color:#ffd966}
+  button{background:#e6b91e;border:none;color:#1d2b3a;font-weight:bold;font-size:1rem;padding:10px 20px;border-radius:40px;cursor:pointer;box-shadow:0 5px 0 #8f6f0e;transition:transform .06s,box-shadow .06s}
+  button:active{transform:translateY(4px);box-shadow:0 1px 0 #8f6f0e}
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<div class="stats">
+  <div class="score-box"><i>⭐</i> <span id="scoreDisplay">0</span></div>
+  <div class="mode-box"><i>🎚️</i> <span id="modeDisplay">Beginner</span></div>
+  <button id="restartButton">↻</button>
+  <div class="best-box"><i>🏆</i> <span id="bestDisplay">0</span></div>
+</div>
+<script>
+(function(){
+  const canvas=document.getElementById('gameCanvas'),ctx=canvas.getContext('2d');
+  const scoreSpan=document.getElementById('scoreDisplay'),bestSpan=document.getElementById('bestDisplay');
+  const modeSpan=document.getElementById('modeDisplay'),restartBtn=document.getElementById('restartButton');
+
+  let score=0,bestScore=0,lives=3,gameOver=false,gameActive=true,paused=false;
+  let animationId=null,currentMode='beginner';
+  let roundTimer=null;
+
+  const MODES={
+    beginner:{name:'Beginner',speed:1.0,spawnEvery:900,letterCount:4,lives:5},
+    medium:{name:'Medium',speed:1.8,spawnEvery:650,letterCount:6,lives:3},
+    expert:{name:'Expert',speed:2.7,spawnEvery:450,letterCount:8,lives:2}
+  };
+  const ALPHABET='ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+  let letters=[],targetLetter=null,lastSpawnTime=0,uiButtons=[],screen='start';
+
+  // ============================================================
+  //  SOUND — Web Audio API + SpeechSynthesis (no external files)
+  // ============================================================
+  let audioCtx=null;
+  let speechAvailable=('speechSynthesis' in window)&&('SpeechSynthesisUtterance' in window);
+  let voices=[];
+  let audioUnlocked=false;
+
+  function loadVoices(){
+    if(!speechAvailable)return;
+    try{const v=window.speechSynthesis.getVoices();if(v&&v.length)voices=v;}catch(e){}
+  }
+  if(speechAvailable){
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged=loadVoices;
+    let polls=0;
+    const p=setInterval(()=>{if(voices.length||polls++>20){clearInterval(p);return;}loadVoices();},250);
+  }
+
+  function ensureAudio(){
+    if(!audioCtx){
+      try{const AC=window.AudioContext||window.webkitAudioContext;if(AC)audioCtx=new AC();}catch(e){}
+    }
+    if(audioCtx&&audioCtx.state==='suspended'){try{audioCtx.resume();}catch(e){}}
+    return audioCtx;
+  }
+
+  function unlockAudio(){
+    if(audioUnlocked)return;
+    const ac=ensureAudio();
+    if(ac){
+      try{
+        const buf=ac.createBuffer(1,1,22050);
+        const src=ac.createBufferSource();
+        src.buffer=buf;src.connect(ac.destination);src.start(0);
+      }catch(e){}
+    }
+    audioUnlocked=true;
+  }
+
+  // Unique pitch per letter (A=440Hz ... Z)
+  function letterFreq(ch){return 440*Math.pow(2,(ch.charCodeAt(0)-65)/12);}
+
+  // Play the target letter's sound (tone + speech if available)
+  function sayLetter(letter){
+    const ac=ensureAudio();
+    if(ac){
+      try{
+        const now=ac.currentTime;
+        const base=letterFreq(letter);
+        const o1=ac.createOscillator();const g1=ac.createGain();
+        o1.type='sine';o1.frequency.value=base;
+        g1.gain.setValueAtTime(0,now);
+        g1.gain.linearRampToValueAtTime(0.28,now+0.03);
+        g1.gain.linearRampToValueAtTime(0,now+0.28);
+        o1.connect(g1).connect(ac.destination);o1.start(now);o1.stop(now+0.3);
+
+        const o2=ac.createOscillator();const g2=ac.createGain();
+        o2.type='triangle';o2.frequency.value=base*1.5;
+        g2.gain.setValueAtTime(0,now+0.15);
+        g2.gain.linearRampToValueAtTime(0.2,now+0.18);
+        g2.gain.linearRampToValueAtTime(0,now+0.42);
+        o2.connect(g2).connect(ac.destination);o2.start(now+0.15);o2.stop(now+0.45);
+      }catch(e){}
+    }
+
+    if(speechAvailable){
+      try{
+        window.speechSynthesis.cancel();
+        const u=new SpeechSynthesisUtterance(letter);
+        u.lang='en-US';u.rate=0.85;u.pitch=1.05;u.volume=1.0;
+        if(voices.length){
+          const en=voices.find(v=>v.lang&&/^en/i.test(v.lang));
+          if(en)u.voice=en;
+        }
+        window.speechSynthesis.speak(u);
+      }catch(e){}
+    }
+  }
+
+  // Correct answer feedback: cheerful ascending chime
+  function playCorrectSound(){
+    const ac=ensureAudio();
+    if(!ac)return;
+    try{
+      const now=ac.currentTime;
+      const notes=[659.25, 783.99, 1046.50]; // E5, G5, C6
+      notes.forEach((f,i)=>{
+        const o=ac.createOscillator();
+        const g=ac.createGain();
+        o.type='sine';
+        o.frequency.value=f;
+        const t=now+i*0.07;
+        g.gain.setValueAtTime(0,t);
+        g.gain.linearRampToValueAtTime(0.22,t+0.015);
+        g.gain.linearRampToValueAtTime(0,t+0.22);
+        o.connect(g).connect(ac.destination);
+        o.start(t);o.stop(t+0.24);
+      });
+    }catch(e){}
+  }
+
+  // Wrong answer / miss feedback: low alert buzz
+  function playWrongSound(){
+    const ac=ensureAudio();
+    if(!ac)return;
+    try{
+      const now=ac.currentTime;
+      [0, 0.16].forEach((offset)=>{
+        const o=ac.createOscillator();
+        const g=ac.createGain();
+        o.type='sawtooth';
+        o.frequency.setValueAtTime(180,now+offset);
+        o.frequency.linearRampToValueAtTime(110,now+offset+0.13);
+        g.gain.setValueAtTime(0,now+offset);
+        g.gain.linearRampToValueAtTime(0.25,now+offset+0.02);
+        g.gain.linearRampToValueAtTime(0,now+offset+0.14);
+        o.connect(g).connect(ac.destination);
+        o.start(now+offset);o.stop(now+offset+0.16);
+      });
+    }catch(e){}
+  }
+  // ============================================================
+
+  function resizeCanvas(){
+    const dpr=window.devicePixelRatio||1;
+    const rect=canvas.getBoundingClientRect();
+    canvas.width=rect.width*dpr;canvas.height=rect.height*dpr;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener('resize',resizeCanvas);
+  window.addEventListener('orientationchange',()=>setTimeout(resizeCanvas,200));
+
+  function updateHUD(){
+    scoreSpan.textContent=score;bestSpan.textContent=bestScore;
+    modeSpan.textContent=MODES[currentMode].name;
+  }
+  function pickTarget(){
+    const pool=ALPHABET.filter(c=>!letters.some(l=>l.char===c));
+    return pool.length?pool[Math.floor(Math.random()*pool.length)]:ALPHABET[Math.floor(Math.random()*26)];
+  }
+
+  // Spawns wave and speaks the exact target letter included in it
+  function spawnWave(){
+    const cfg=MODES[currentMode],W=canvas.clientWidth;
+    letters=letters.filter(l=>l.y<canvas.clientHeight+60);
+    targetLetter=pickTarget();
+
+    const distractors=ALPHABET.filter(c=>c!==targetLetter)
+      .sort(()=>Math.random()-0.5)
+      .slice(0,cfg.letterCount-1);
+
+    const wave=[targetLetter,...distractors].sort(()=>Math.random()-0.5);
+    const spacing=W/(wave.length+1);
+
+    wave.forEach((ch,i)=>{
+      letters.push({
+        char:ch,
+        x:spacing*(i+1),
+        y:-40-Math.random()*80,
+        speed:(cfg.speed*(0.85+Math.random()*0.4))*60,
+        isTarget:ch===targetLetter,
+        wobble:Math.random()*Math.PI*2,
+        wobbleAmp:6+Math.random()*8
+      });
+    });
+
+    // Speak the exact target letter now in the wave
+    sayLetter(targetLetter);
+  }
+
+  function resetGameFromGesture(mode){
+    if(roundTimer){clearTimeout(roundTimer);roundTimer=null;}
+    if(mode)currentMode=mode;
+    const cfg=MODES[currentMode];
+    score=0;lives=cfg.lives;gameOver=false;gameActive=true;paused=false;
+    letters=[];targetLetter=null;lastSpawnTime=0;screen='playing';
+    updateHUD();
+    if(animationId){cancelAnimationFrame(animationId);animationId=null;}
+    ensureAudio();
+    spawnWave();
+    draw();gameLoop();
+  }
+
+  function endGame(){
+    if(roundTimer){clearTimeout(roundTimer);roundTimer=null;}
+    gameOver=true;gameActive=false;screen='gameover';
+    if(score>bestScore)bestScore=score;
+    updateHUD();
+    try{localStorage.setItem('alphaBest',bestScore);}catch(e){}
+    if(animationId){cancelAnimationFrame(animationId);animationId=null;}
+    draw();
+  }
+
+  function handleMiss(){
+    if(gameOver)return;
+    playWrongSound();
+    lives--;
+    letters=[];
+    targetLetter=null;
+    updateHUD();
+    if(lives<=0){
+      endGame();
+    } else {
+      roundTimer=setTimeout(()=>{
+        roundTimer=null;
+        if(!gameOver){spawnWave();lastSpawnTime=performance.now();}
+      },350);
+    }
+  }
+
+  function handleCorrect(){
+    playCorrectSound();
+    score++;
+    if(score>bestScore)bestScore=score;
+    updateHUD();
+    letters=[];
+    targetLetter=null;
+    roundTimer=setTimeout(()=>{
+      roundTimer=null;
+      if(!gameOver){spawnWave();lastSpawnTime=performance.now();}
+    },350);
+  }
+
+  function handleWrong(letter){
+    if(gameOver)return;
+    playWrongSound();
+    lives--;
+    letters=letters.filter(l=>l!==letter);
+    updateHUD();
+    if(lives<=0)endGame();
+  }
+
+  function roundRect(c,x,y,w,h,r){
+    c.beginPath();c.moveTo(x+r,y);
+    c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);
+    c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath();
+  }
+
+  function draw(){
+    const W=canvas.clientWidth,H=canvas.clientHeight;
+    ctx.clearRect(0,0,W,H);
+
+    for(let i=0;i<60;i++){
+      const sx=(i*53)%W,sy=(i*97)%H;
+      ctx.beginPath();ctx.arc(sx,sy,1+(i%3),0,Math.PI*2);
+      ctx.fillStyle=`rgba(255,240,180,${0.15+(i%4)*0.05})`;ctx.fill();
+    }
+
+    if(screen==='start'){
+      uiButtons=[];
+      ctx.textAlign='center';
+      ctx.fillStyle='#ffd966';ctx.font='bold 34px sans-serif';
+      ctx.fillText('🎵 Sound & Letter',W/2,H*0.20);
+      ctx.fillStyle='#b8d8ff';ctx.font='18px sans-serif';
+      ctx.fillText('Hear the sound, tap the right letter!',W/2,H*0.28);
+      ctx.fillStyle='#9dc6f0';ctx.font='13px sans-serif';
+      ctx.fillText('Sound starts after you pick a mode',W/2,H*0.34);
+      ctx.fillStyle='#9dc6f0';ctx.font='16px sans-serif';
+      ctx.fillText('Choose a speed:',W/2,H*0.44);
+
+      const modes=['beginner','medium','expert'],labels=['🌱 Beginner','⚡ Medium','🔥 Expert'];
+      const btnW=Math.min(260,W-60),btnH=56,startY=H*0.50;
+      modes.forEach((m,i)=>{
+        const bx=W/2-btnW/2,by=startY+i*(btnH+16);
+        ctx.fillStyle='#8f6f0e';roundRect(ctx,bx,by+5,btnW,btnH,30);ctx.fill();
+        ctx.fillStyle=(currentMode===m)?'#ffd966':'#e6b91e';roundRect(ctx,bx,by,btnW,btnH,30);ctx.fill();
+        ctx.fillStyle='#1d2b3a';ctx.font='bold 20px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+        ctx.fillText(labels[i],W/2,by+btnH/2+1);ctx.textBaseline='alphabetic';
+        uiButtons.push({id:'mode_'+m,x:bx,y:by,w:btnW,h:btnH});
+      });
+      return;
+    }
+
+    const now=performance.now();
+    letters.forEach(l=>{
+      const wobble=Math.sin((now/400)+l.wobble)*l.wobbleAmp;
+      const drawX=l.x+wobble;
+      ctx.shadowColor='#ffffff55';ctx.shadowBlur=10;
+      ctx.beginPath();ctx.arc(drawX,l.y,30,0,Math.PI*2);
+      const grad=ctx.createRadialGradient(drawX-8,l.y-8,4,drawX,l.y,32);
+      grad.addColorStop(0,'#4a80b0');grad.addColorStop(1,'#1a3a5a');
+      ctx.fillStyle=grad;ctx.fill();ctx.shadowBlur=0;
+      ctx.strokeStyle='#7fb8e0';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#ffffff';ctx.font='bold 30px sans-serif';
+      ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillText(l.char,drawX,l.y+2);ctx.textBaseline='alphabetic';
+    });
+
+    if(screen==='playing'){
+      ctx.font='26px sans-serif';ctx.textAlign='left';ctx.fillStyle='#ff7788';
+      let hearts='';for(let i=0;i<lives;i++)hearts+='❤️ ';
+      ctx.fillText(hearts,16,40);
+      ctx.font='16px sans-serif';ctx.fillStyle='#b8d8ff';ctx.textAlign='right';
+      ctx.fillText('🔊 replay',W-16,40);
+      uiButtons=[{id:'replay',x:W-130,y:14,w:120,h:44}];
+    } else uiButtons=[];
+
+    if(paused&&screen==='playing'){
+      ctx.fillStyle='#0b1a2fcc';ctx.fillRect(0,0,W,H);
+      ctx.font='bold 34px sans-serif';ctx.fillStyle='#ffd966';ctx.textAlign='center';
+      ctx.fillText('PAUSED',W/2,H/2);
+      ctx.font='18px sans-serif';ctx.fillStyle='#b8d8ff';
+      ctx.fillText('tap to resume',W/2,H/2+40);
+    }
+
+    if(screen==='gameover'){
+      ctx.fillStyle='#0b1a2fcc';ctx.fillRect(0,0,W,H);
+      ctx.textAlign='center';
+      ctx.font='bold 36px sans-serif';ctx.fillStyle='#ffd966';
+      ctx.fillText('GAME OVER',W/2,H*0.20);
+      ctx.font='20px sans-serif';ctx.fillStyle='#b8d8ff';
+      ctx.fillText('Score: '+score,W/2,H*0.28);
+      ctx.fillText('Best: '+bestScore,W/2,H*0.34);
+      ctx.fillStyle='#9dc6f0';ctx.font='16px sans-serif';
+      ctx.fillText('Play again:',W/2,H*0.43);
+
+      const modes=['beginner','medium','expert'],labels=['🌱 Beginner','⚡ Medium','🔥 Expert'];
+      const btnW=Math.min(260,W-60),btnH=52,startY=H*0.48;
+      modes.forEach((m,i)=>{
+        const bx=W/2-btnW/2,by=startY+i*(btnH+14);
+        ctx.fillStyle='#8f6f0e';roundRect(ctx,bx,by+4,btnW,btnH,26);ctx.fill();
+        ctx.fillStyle=(currentMode===m)?'#ffd966':'#e6b91e';roundRect(ctx,bx,by,btnW,btnH,26);ctx.fill();
+        ctx.fillStyle='#1d2b3a';ctx.font='bold 20px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+        ctx.fillText(labels[i],W/2,by+btnH/2+1);ctx.textBaseline='alphabetic';
+        uiButtons.push({id:'mode_'+m,x:bx,y:by,w:btnW,h:btnH});
+      });
+    }
+  }
+
+  function gameLoop(){
+    if(screen!=='playing'||paused)return;
+    const H=canvas.clientHeight;
+
+    letters.forEach(l=>{l.y+=l.speed*(1/60);});
+
+    if(letters.length>0&&letters.some(l=>l.y-30>H+20)){
+      handleMiss();
+    }
+
+    if(letters.length===0&&!roundTimer){
+      const now=performance.now();
+      if(now-lastSpawnTime>MODES[currentMode].spawnEvery){
+        spawnWave();
+        lastSpawnTime=now;
+      }
+    }
+
+    draw();
+    animationId=requestAnimationFrame(gameLoop);
+  }
+
+  function getPos(e){
+    const rect=canvas.getBoundingClientRect();
+    const cx=e.touches?e.touches[0].clientX:e.clientX;
+    const cy=e.touches?e.touches[0].clientY:e.clientY;
+    return {x:cx-rect.left,y:cy-rect.top};
+  }
+  function insideButton(pos,btn){
+    return pos.x>=btn.x&&pos.x<=btn.x+btn.w&&pos.y>=btn.y&&pos.y<=btn.y+btn.h;
+  }
+
+  function handleTap(e){
+    e.preventDefault();
+    unlockAudio();
+    const pos=getPos(e);
+
+    if(screen==='start'){
+      for(const btn of uiButtons){
+        if(btn.id.startsWith('mode_')&&insideButton(pos,btn)){
+          resetGameFromGesture(btn.id.replace('mode_',''));
+          return;
+        }
+      }
+      return;
+    }
+
+    if(screen==='gameover'){
+      for(const btn of uiButtons){
+        if(btn.id.startsWith('mode_')&&insideButton(pos,btn)){
+          resetGameFromGesture(btn.id.replace('mode_',''));
+          return;
+        }
+      }
+      return;
+    }
+
+    if(screen==='playing'){
+      for(const btn of uiButtons){
+        if(btn.id==='replay'&&insideButton(pos,btn)){
+          if(targetLetter)sayLetter(targetLetter);
+          return;
+        }
+      }
+      if(paused){paused=false;gameLoop();draw();return;}
+
+      const sorted=[...letters].sort((a,b)=>b.y-a.y);
+      for(const l of sorted){
+        const dx=pos.x-l.x,dy=pos.y-l.y;
+        if(Math.sqrt(dx*dx+dy*dy)<44){
+          if(l.isTarget)handleCorrect();else handleWrong(l);
+          return;
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener('touchstart',handleTap,{passive:false});
+  canvas.addEventListener('mousedown',handleTap);
+  restartBtn.addEventListener('click',e=>{e.stopPropagation();resetGameFromGesture(currentMode);});
+
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden&&screen==='playing'){
+      paused=true;
+      if(animationId){cancelAnimationFrame(animationId);animationId=null;}
+    }else if(!document.hidden&&paused&&screen==='playing'){draw();}
+  });
+
+  try{const s=localStorage.getItem('alphaBest');if(s)bestScore=parseInt(s,10)||0;}catch(e){}
+
+  resizeCanvas();
+  updateHUD();
+  draw();
+})();
+</script>
+</body>
+</html>
